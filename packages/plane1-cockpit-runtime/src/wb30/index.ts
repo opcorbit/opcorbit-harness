@@ -92,6 +92,7 @@ import {
   InMemoryModelStore,
   createModelService,
   registerModelRoutes,
+  sameWb30Space,
   type ModelBudgetAndLedgerPort,
   type ModelConnectionDescriptor,
   type ModelService,
@@ -443,9 +444,9 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
         actor.tenantId,
         existingModel.connectionId,
       );
-      const isByosInternalSelfUse =
-        connection !== null &&
-        connection.executionChannel === 'byos_internal_self_use';
+      const isByosRun =
+        input.actualExecutionChannel === 'byos_internal_self_use' ||
+        connection?.executionChannel === 'byos_internal_self_use';
       const estimatedCostCents = options?.estimateRunCostCents
         ? options.estimateRunCostCents({
             botId: existingModel.botId,
@@ -454,15 +455,9 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
             currency: existingModel.currency,
             billingOwner: existingModel.billingOwner,
           })
-        : isByosInternalSelfUse
+        : isByosRun
           ? 0
           : defaultEstimatedCost;
-      const actualExecutionChannel = isByosInternalSelfUse
-        ? 'byos_internal_self_use'
-        : input.actualExecutionChannel;
-      const actualModelVersion = isByosInternalSelfUse
-        ? existingModel.defaultModelId
-        : input.actualModelVersion;
 
       const reserveOpId = `op_rsv_${sha256Hex(`${input.operationId}:${input.requestId}`).slice(0, 24)}`;
       const reserveRes = await modelRef.reserveBudget(actor, {
@@ -475,8 +470,8 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
         requestId: input.requestId,
         estimatedCostCents,
         currency: existingModel.currency,
-        actualExecutionChannel,
-        actualModelVersion,
+        actualExecutionChannel: input.actualExecutionChannel,
+        actualModelVersion: input.actualModelVersion,
         billingOwner: existingModel.billingOwner,
         conversationId: input.conversationId,
       });
@@ -858,14 +853,55 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
 
   persistenceArmed = true;
 
+  function isConnectionAllowedInSpace(
+    conn: ModelConnectionDescriptor,
+    space: Wb30Space,
+  ): boolean {
+    if (conn.allowedSpaces === null || conn.allowedSpaces.length === 0) {
+      return true;
+    }
+    return conn.allowedSpaces.some((s) => sameWb30Space(s, space));
+  }
+
   function selectDefaultBotConnection(
     conns: readonly ModelConnectionDescriptor[],
+    space: Wb30Space,
   ): ModelConnectionDescriptor | undefined {
     return (
       conns.find(
-        (c) => c.connectionId === 'conn-offline-stub' && c.status === 'available',
-      ) ?? conns.find((c) => c.status === 'available')
+        (c) =>
+          c.connectionId === 'conn-offline-stub' &&
+          c.status === 'available' &&
+          isConnectionAllowedInSpace(c, space),
+      ) ??
+      conns.find(
+        (c) => c.status === 'available' && isConnectionAllowedInSpace(c, space),
+      )
     );
+  }
+
+  async function resolveDefaultBotConnection(
+    tenantId: string,
+    space: Wb30Space,
+    defaultModelId: string,
+  ): Promise<ModelConnectionDescriptor | undefined> {
+    const conns = await modelStore.listConnections(tenantId);
+    const matched = selectDefaultBotConnection(conns, space);
+    if (matched) return matched;
+    if (conns.some((c) => c.connectionId === 'conn-offline-stub')) {
+      return undefined;
+    }
+    return modelStore.seedConnection({
+      tenantId,
+      connectionId: 'conn-offline-stub',
+      label: '本地离线模拟连接',
+      status: 'available',
+      executionChannel: 'offline-stub',
+      supportedModelIds: [defaultModelId, 'gemini-4-neon', 'offline-stub-default'],
+      allowedBillingOwners: ['owner_personal', 'team_project'],
+      supportedCurrencies: ['CNY', 'USD'],
+      updatedAt: host.clock.nowIso(),
+    });
   }
 
   async function syncPostDispatchPartitions(
@@ -928,41 +964,33 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
           });
         }
         if (!(await modelStore.getBotModel(actor.tenantId, botId))) {
-          const conns = await modelStore.listConnections(actor.tenantId);
-          let defaultConn = selectDefaultBotConnection(conns);
-          if (!defaultConn) {
-            defaultConn = modelStore.seedConnection({
+          const defaultConn = await resolveDefaultBotConnection(
+            actor.tenantId,
+            dirBot.space,
+            dirBot.defaultModelId,
+          );
+          if (defaultConn) {
+            modelStore.seedBotModel({
+              botId,
               tenantId: actor.tenantId,
-              connectionId: 'conn-offline-stub',
-              label: '本地离线模拟连接',
-              status: 'available',
-              executionChannel: 'offline-stub',
-              supportedModelIds: [dirBot.defaultModelId, 'gemini-4-neon', 'offline-stub-default'],
-              allowedBillingOwners: ['owner_personal', 'team_project'],
-              supportedCurrencies: ['CNY', 'USD'],
-              updatedAt: host.clock.nowIso(),
+              ownerActorId: dirBot.ownerActorId,
+              space: dirBot.space,
+              allowedSpaces: dirBot.allowedSpaces,
+              modelVersion: 1,
+              modelRevision: dirBot.modelRevision,
+              policyEpoch: dirBot.policyEpoch,
+              defaultModelId: defaultConn.supportedModelIds.includes(dirBot.defaultModelId)
+                ? dirBot.defaultModelId
+                : (defaultConn.supportedModelIds[0] ?? 'offline-stub-default'),
+              connectionId: defaultConn.connectionId,
+              budgetCents: 5_000,
+              currency: defaultConn.supportedCurrencies[0] ?? 'CNY',
+              billingOwner: defaultConn.allowedBillingOwners[0] ?? 'owner_personal',
+              unavailablePolicyId: 'ask',
+              createdAt: dirBot.createdAt,
+              updatedAt: dirBot.updatedAt,
             });
           }
-          modelStore.seedBotModel({
-            botId,
-            tenantId: actor.tenantId,
-            ownerActorId: dirBot.ownerActorId,
-            space: dirBot.space,
-            allowedSpaces: dirBot.allowedSpaces,
-            modelVersion: 1,
-            modelRevision: dirBot.modelRevision,
-            policyEpoch: dirBot.policyEpoch,
-            defaultModelId: defaultConn.supportedModelIds.includes(dirBot.defaultModelId)
-              ? dirBot.defaultModelId
-              : (defaultConn.supportedModelIds[0] ?? 'offline-stub-default'),
-            connectionId: defaultConn.connectionId,
-            budgetCents: 5_000,
-            currency: defaultConn.supportedCurrencies[0] ?? 'CNY',
-            billingOwner: defaultConn.allowedBillingOwners[0] ?? 'owner_personal',
-            unavailablePolicyId: 'ask',
-            createdAt: dirBot.createdAt,
-            updatedAt: dirBot.updatedAt,
-          });
         }
         if (!(await knowledgeStore.getBot(actor.tenantId, botId))) {
           knowledgeStore.seedBot({
@@ -1020,40 +1048,33 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
           });
         }
         if (!(await modelStore.getBotModel(actor.tenantId, targetBotId))) {
-          const conns = await modelStore.listConnections(actor.tenantId);
-          const defaultConn =
-            selectDefaultBotConnection(conns) ??
-            modelStore.seedConnection({
+          const defaultConn = await resolveDefaultBotConnection(
+            actor.tenantId,
+            dirBot.space,
+            dirBot.defaultModelId,
+          );
+          if (defaultConn) {
+            modelStore.seedBotModel({
+              botId: targetBotId,
               tenantId: actor.tenantId,
-              connectionId: 'conn-offline-stub',
-              label: '本地离线模拟连接',
-              status: 'available',
-              executionChannel: 'offline-stub',
-              supportedModelIds: [dirBot.defaultModelId, 'gemini-4-neon', 'offline-stub-default'],
-              allowedBillingOwners: ['owner_personal', 'team_project'],
-              supportedCurrencies: ['CNY', 'USD'],
-              updatedAt: host.clock.nowIso(),
+              ownerActorId: dirBot.ownerActorId,
+              space: dirBot.space,
+              allowedSpaces: dirBot.allowedSpaces,
+              modelVersion: 1,
+              modelRevision: dirBot.modelRevision,
+              policyEpoch: dirBot.policyEpoch,
+              defaultModelId: defaultConn.supportedModelIds.includes(dirBot.defaultModelId)
+                ? dirBot.defaultModelId
+                : (defaultConn.supportedModelIds[0] ?? 'offline-stub-default'),
+              connectionId: defaultConn.connectionId,
+              budgetCents: 5_000,
+              currency: defaultConn.supportedCurrencies[0] ?? 'CNY',
+              billingOwner: defaultConn.allowedBillingOwners[0] ?? 'owner_personal',
+              unavailablePolicyId: 'ask',
+              createdAt: dirBot.createdAt,
+              updatedAt: dirBot.updatedAt,
             });
-          modelStore.seedBotModel({
-            botId: targetBotId,
-            tenantId: actor.tenantId,
-            ownerActorId: dirBot.ownerActorId,
-            space: dirBot.space,
-            allowedSpaces: dirBot.allowedSpaces,
-            modelVersion: 1,
-            modelRevision: dirBot.modelRevision,
-            policyEpoch: dirBot.policyEpoch,
-            defaultModelId: defaultConn.supportedModelIds.includes(dirBot.defaultModelId)
-              ? dirBot.defaultModelId
-              : (defaultConn.supportedModelIds[0] ?? 'offline-stub-default'),
-            connectionId: defaultConn.connectionId,
-            budgetCents: 5_000,
-            currency: defaultConn.supportedCurrencies[0] ?? 'CNY',
-            billingOwner: defaultConn.allowedBillingOwners[0] ?? 'owner_personal',
-            unavailablePolicyId: 'ask',
-            createdAt: dirBot.createdAt,
-            updatedAt: dirBot.updatedAt,
-          });
+          }
         }
         if (!(await knowledgeStore.getBot(actor.tenantId, targetBotId))) {
           knowledgeStore.seedBot({

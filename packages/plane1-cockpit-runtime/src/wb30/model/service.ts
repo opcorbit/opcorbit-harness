@@ -411,12 +411,14 @@ export function createModelService(ports: ModelServicePorts): ModelService {
     const tenantConnections = await store.listConnections(actor.tenantId);
     const availableConnections = Object.freeze(
       tenantConnections
-        .filter((conn) =>
-          requestedSpace !== null
-            ? isConnectionAllowedInSpace(conn, requestedSpace)
-            : visibleSpaces.some((space) =>
-                isConnectionAllowedInSpace(conn, space),
-              ),
+        .filter(
+          (conn) =>
+            conn.tenantId === actor.tenantId &&
+            (requestedSpace !== null
+              ? isConnectionAllowedInSpace(conn, requestedSpace)
+              : visibleSpaces.some((space) =>
+                  isConnectionAllowedInSpace(conn, space),
+                )),
         )
         .map((conn) => Object.freeze(conn)),
     );
@@ -1433,6 +1435,11 @@ export function createModelService(ports: ModelServicePorts): ModelService {
               cmd.requestId,
               tx,
             );
+            const existingSnap = await store.getRunSnapshot(
+              actor.tenantId,
+              existingResv.runId,
+              tx,
+            );
             const totalTokens = resolveTotalTokens(
               cmd.inputTokens,
               cmd.outputTokens,
@@ -1446,14 +1453,21 @@ export function createModelService(ports: ModelServicePorts): ModelService {
               existingLedger.lastReceiptId === cmd.settlementReceiptId
             ) {
               const expectedActualModelVersion =
-                cmd.actualModelVersion ?? existingResv.actualModelVersion;
+                cmd.actualModelVersion ??
+                existingSnap?.actualModelVersion ??
+                existingLedger.actualModelVersion ??
+                existingResv.actualModelVersion;
+              const expectedCachedInputTokens =
+                cmd.cachedInputTokens !== undefined
+                  ? cmd.cachedInputTokens
+                  : existingLedger.cachedInputTokens;
               const sameValues =
                 existingLedger.costCents === cmd.actualCostCents &&
                 existingLedger.currency === cmd.currency &&
                 existingLedger.inputTokens === cmd.inputTokens &&
                 existingLedger.outputTokens === cmd.outputTokens &&
                 existingLedger.totalTokens === totalTokens &&
-                existingLedger.cachedInputTokens === cmd.cachedInputTokens &&
+                existingLedger.cachedInputTokens === expectedCachedInputTokens &&
                 existingLedger.actualModelVersion === expectedActualModelVersion;
               if (!sameValues) {
                 return {
@@ -1528,14 +1542,10 @@ export function createModelService(ports: ModelServicePorts): ModelService {
               updatedAt: now,
             });
 
-            const existingSnap = await store.getRunSnapshot(
-              actor.tenantId,
-              existingResv.runId,
-              tx,
-            );
             const resolvedActualModelVersion =
               cmd.actualModelVersion ??
               existingSnap?.actualModelVersion ??
+              existingLedger?.actualModelVersion ??
               existingResv.actualModelVersion;
             const nextCachedInputTokens =
               cmd.cachedInputTokens !== undefined
@@ -1978,11 +1988,15 @@ export function createModelService(ports: ModelServicePorts): ModelService {
 
               // Exact same receipt & metering data -> strict idempotent dedupe (0 double-booking).
               if (existing.lastReceiptId === cmd.receiptId) {
+                const expectedCachedInputTokens =
+                  cmd.cachedInputTokens !== undefined
+                    ? cmd.cachedInputTokens
+                    : existing.cachedInputTokens;
                 const sameMetrics =
                   existing.inputTokens === cmd.inputTokens &&
                   existing.outputTokens === cmd.outputTokens &&
                   existing.totalTokens === totalTokens &&
-                  existing.cachedInputTokens === cmd.cachedInputTokens &&
+                  existing.cachedInputTokens === expectedCachedInputTokens &&
                   existing.costCents === cmd.costCents &&
                   existing.currency === cmd.currency;
                 if (!sameMetrics) {
