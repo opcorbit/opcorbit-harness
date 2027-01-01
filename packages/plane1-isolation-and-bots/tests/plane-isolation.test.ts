@@ -536,6 +536,96 @@ it('checks the fixed module name when a resolved path is converted to a file URL
   ]);
 });
 
+describe('node:module destructuring', () => {
+  const forbidden = '@opcorbit/plane1-fixture';
+  const load = `make(import.meta.url)("${forbidden}")`;
+
+  function verify(source: string) {
+    const root = createTempPlane2Tree();
+    const entry = 'plane2/src/api/index.ts';
+    fs.writeFileSync(path.join(root, entry), `import * as mod from "node:module";\n${source}`);
+    return new PlaneIsolationVerifier().verify({ rootDir: root, entryPoints: [entry] });
+  }
+
+  it.each([
+    'let make; ({ createRequire: make = fallback } = mod);',
+    'let make; ({ createRequire: (make) = fallback } = mod);',
+    'let make; ({ ["createRequire"]: ((make)) = fallback } = require("module"));',
+    'let make; ({ createRequire: (make) } = mod);',
+    'const { createRequire: make = fallback } = mod;',
+    'const { ...rest } = mod; const make = rest.createRequire;',
+    'let rest; ({ ...rest } = mod); const { createRequire: make } = rest;',
+    'const { isBuiltin, ...rest } = await import("node:module"); const make = rest["createRequire"];',
+    'const { api: { createRequire: make } = mod } = {};',
+    'const { default: { createRequire: make } } = mod;',
+    'const { Module: api } = mod; const { createRequire: make } = api;',
+    'const { createRequire: make } = mod.default;',
+    'const { createRequire: make } = mod["Module"];',
+    'import api = require("module"); const { createRequire: make } = api;',
+    'let api, make; ({ createRequire: make = fallback } = api = mod);',
+    'const { createRequire: make } = { ...mod };',
+    'const { createRequire: make } = flag ? mod : otherObj;',
+    'const local = mod.createRequire(import.meta.url); const { createRequire: make } = local("node:module");',
+    'let api; (api) = mod; const { createRequire: make } = api;',
+    'let make; (make) = mod.createRequire;',
+  ])('tracks the renamed factory in %s', (binding) => {
+    expect(verify(`${binding}\n${load};`).violations).toEqual([
+      expect.objectContaining({ line: 3, kind: 'create_require', specifier: forbidden }),
+    ]);
+  });
+
+  it.each([
+    `let createRequire; ({ createRequire = fallback } = mod); createRequire(import.meta.url)("${forbidden}");`,
+    `function run({ createRequire: make = fallback } = mod) { ${load}; } run();`,
+    `function run({ ...rest } = mod) { rest.createRequire(import.meta.url)("${forbidden}"); } run();`,
+    `function run({ createRequire: make }) { ${load}; } run(mod);`,
+    `const run = ({ createRequire: make }) => ${load}; run(mod);`,
+    `const run = ((_, { createRequire: make }) => ${load}); run(1, mod);`,
+    `(({ createRequire: make }) => ${load})(mod);`,
+    `import("node:module").then(({ createRequire: make }) => ${load});`,
+    `const { createRequire: make } = mod; const { resolve: find } = make(import.meta.url); find("${forbidden}");`,
+  ])('tracks shorthand and parameter bindings in %s', (source) => {
+    expect(verify(source).violations).toEqual([
+      expect.objectContaining({ kind: 'create_require', specifier: forbidden }),
+    ]);
+  });
+
+  it.each([
+    '({ createRequire: obj.make } = mod);',
+    '({ createRequire: obj.make = fallback } = mod);',
+    '({ ["createRequire"]: arr[0] } = mod);',
+    '({ createRequire: { name } } = mod);',
+    '({ createRequire: [first] } = mod);',
+    '({ ...obj.rest } = mod);',
+    'obj.make = mod.createRequire;',
+    'obj.ns = mod;',
+    'const { createRequire: { name } } = mod;',
+    'const { createRequire: [first] } = mod;',
+    'function run({ createRequire: { name } } = mod) {}',
+    'function run({ [key]: make = fallback } = mod) {}',
+  ])('rejects an untrackable factory or rest target once in %s', (source) => {
+    expect(verify(source).violations).toEqual([
+      expect.objectContaining({ line: 2, kind: 'create_require', specifier: '__UNRESOLVED_DYNAMIC_CREATE_REQUIRE__' }),
+    ]);
+  });
+
+  it.each([
+    'let check; ({ isBuiltin: check = fallback } = mod); check("node:fs");',
+    'let make; ({ createRequire: make = fallback } = mod); make(import.meta.url)("node:fs");',
+    'let b; ({ a: b = 1 } = otherObj);',
+    '({ createRequire: obj.make, ...obj.rest } = otherObj);',
+    'const { ...rest } = mod; rest.isBuiltin("node:fs");',
+    '({ isBuiltin: obj.check = fallback } = mod);',
+    'const { isBuiltin: { name } } = mod;',
+    'const { createRequire: make } = { ...otherObj }; make("test")("node:fs");',
+    'const { main } = require;',
+    'const { createRequire: make } = mod; const { cache, resolve: find } = make(import.meta.url); find("node:fs");',
+    `function run({ createRequire: make }) { ${load}; } run(otherObj);`,
+  ])('allows safe destructuring in %s', (source) => {
+    expect(verify(source).violations).toEqual([]);
+  });
+});
+
 describe('R1 module-target checks', () => {
   it('reports partial createRequire targets with or without a conditional branch', () => {
     const root = createTempPlane2Tree();
