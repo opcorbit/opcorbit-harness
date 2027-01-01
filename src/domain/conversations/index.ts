@@ -18,6 +18,8 @@ export {
   type RegisterSourceMirrorInput,
 } from './service';
 
+export type { FormalToolLoopConfig, FormalToolLoopMeteringConfig } from './formal-tool-loop';
+
 export {
   DEFAULT_CONNECTION_MODELS,
   ModelSwitchCoordinator,
