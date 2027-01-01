@@ -167,12 +167,13 @@ export function createManagedAutomationDaemon(options: CreateManagedAutomationDa
   const clock = options.clock ?? systemClock;
   const leaseCoordinator = options.leaseCoordinator ?? new SingleActiveLeaseCoordinator({ clock, defaultLeaseTtlMs: config.leaseTtlMs, store: options.leaseStore, cutoverReceiptSigningSecret: options.cutoverReceiptSigningSecret });
   let status: ManagedDaemonLifecycleStatus = config.enabled ? 'stopped' : 'disabled';
-  let startedAtMs: number | null = null; let stoppedAtMs: number | null = null; let startCount = 0; let stopCount = 0;
+  let startedAtMs: number | null = null; let stoppedAtMs: number | null = null; let startCount = 0; let stopCount = 0; let activeSchStops = 0;
   let startPromise: Promise<ManagedDaemonHealthSnapshot> | null = null; let stopPromise: Promise<ManagedDaemonHealthSnapshot> | null = null;
   let activeAttempt: { cancelled: boolean; schedulerReady: boolean; drainTriggered: boolean; jobsPaused: boolean; earlyStop: Promise<void> | null } | null = null;
   let sigterm: (() => void) | null = null; let sigint: (() => void) | null = null;
   const getStatus = (): ManagedDaemonLifecycleStatus => status;
   const isStopping = (): boolean => status === 'draining' || status === 'stopped' || Boolean(activeAttempt?.cancelled);
+  const stopSch = (ms: number): Promise<void> => { activeSchStops += 1; return runtime.scheduler.stop({ drainTimeoutMs: ms }).finally(() => { activeSchStops -= 1; }); };
   const registeredJobs = new Map<string, { readonly job: ScheduledJobDefinition; readonly options?: ManagedJobRegistrationOptions }>();
   const pendingRegisterIds = new Set<string>();
   const userSchAudit = safeObserver(options.onSchedulerAuditEvent);
@@ -185,7 +186,7 @@ export function createManagedAutomationDaemon(options: CreateManagedAutomationDa
           activeAttempt.schedulerReady = true;
           if (activeAttempt.cancelled && !activeAttempt.earlyStop) {
             activeAttempt.jobsPaused = true; for (const id of registeredJobs.keys()) runtime.scheduler.setJobEnabled(id, false);
-            activeAttempt.earlyStop = runtime.scheduler.stop({ drainTimeoutMs: 50 }).catch(() => undefined);
+            activeAttempt.earlyStop = stopSch(50).catch(() => undefined);
           }
         }
         userSchAudit?.(ev);
@@ -203,8 +204,7 @@ export function createManagedAutomationDaemon(options: CreateManagedAutomationDa
   const detachSignals = (): void => { if (sigterm) { process.off('SIGTERM', sigterm); sigterm = null; } if (sigint) { process.off('SIGINT', sigint); sigint = null; } };
   const attachSignals = (): void => { detachSignals(); sigterm = () => { void stop().catch(() => undefined); }; sigint = () => { void stop().catch(() => undefined); }; process.on('SIGTERM', sigterm); process.on('SIGINT', sigint); };
   const rollbackStart = async (earlyStop?: Promise<void> | null): Promise<void> => {
-    try { if (earlyStop) await raceWithTimeout(earlyStop, 100); } catch { /* isolate */ }
-    try { await raceWithTimeout(runtime.scheduler.stop({ drainTimeoutMs: 50 }), 100); } catch { /* isolate */ }
+    try { await raceWithTimeout(earlyStop ?? stopSch(50), 100); } catch { /* isolate */ }
     try { if (runtime.gateway) await raceWithTimeout(runtime.gateway.stop(), 50); } catch { /* isolate */ }
     try { detachSignals(); } catch { /* isolate */ }
   };
@@ -232,13 +232,13 @@ export function createManagedAutomationDaemon(options: CreateManagedAutomationDa
   const drainStop = async (overrideDrainMs?: number): Promise<ManagedDaemonHealthSnapshot> => {
     const drainMs = overrideDrainMs ?? config.drainTimeoutMs; status = 'draining'; let gwErr: unknown;
     const gwStop = runtime.gateway ? raceWithTimeout(runtime.gateway.stop(), drainMs).catch((e: unknown) => { gwErr = e; }) : Promise.resolve();
-    try { await raceWithTimeout(runtime.scheduler.stop({ drainTimeoutMs: drainMs }), drainMs + 50); }
+    try { await raceWithTimeout(stopSch(drainMs), drainMs + 50); }
     finally { try { await gwStop; if (gwErr !== undefined) throw gwErr; } finally { detachSignals(); status = 'stopped'; stoppedAtMs = clock.now(); stopCount += 1; } }
     return getHealthSnapshot();
   };
   const start = async (): Promise<ManagedDaemonHealthSnapshot> => {
     if (status === 'disabled') return getHealthSnapshot();
-    if (status === 'draining' || stopPromise !== null) throw new ManagedDaemonStateError('DAEMON_DRAINING', 'Cannot start while draining');
+    if (status === 'draining' || stopPromise !== null || activeSchStops > 0) throw new ManagedDaemonStateError('DAEMON_DRAINING', 'Cannot start while draining');
     if (status === 'running') return getHealthSnapshot();
     if (status === 'starting' && startPromise) return startPromise;
     status = 'starting';

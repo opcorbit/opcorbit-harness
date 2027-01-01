@@ -1,4 +1,5 @@
 import http, { type Server } from 'node:http';
+import net from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   CronParseError,
@@ -1119,26 +1120,88 @@ describe('createManagedAutomationDaemon & loadManagedAutomationDaemonConfig (P6 
       expect(restarted.startCount).toBe(1);
       expect(executedCount).toBe(1);
 
-      // Bugbot #5111640357: Open keep-alive client to /healthz must NOT hold stop() past drainTimeoutMs + 50
-      const keepAliveAgent = new http.Agent({ keepAlive: true, maxSockets: 1 });
-      const openReqStatus = await new Promise<number>((resolve, reject) => {
-        const req = http.get(
-          { host: '127.0.0.1', port: fixedHealthPort, path: '/healthz', agent: keepAliveAgent },
-          (res) => {
-            res.resume();
-            res.on('end', () => resolve(res.statusCode ?? 0));
-          },
-        );
-        req.on('error', reject);
+      await daemon.stop({ drainTimeoutMs: 50 });
+      expect(clock.activeTimers).toBe(0);
+    });
+
+    it('R3-S1-1 & Bugbot #5111711857: half-open health socket triggers bounded stop timeout, blocks split-brain restart with DAEMON_DRAINING, and recovers after socket closes', async () => {
+      const clock = new SpyClock(Date.now());
+      const daemon = trackDaemon(
+        createManagedAutomationDaemon({
+          clock,
+          scheduler: { healthServer: { host: '127.0.0.1', port: 0 } },
+        }),
+      );
+
+      const running = await daemon.start();
+      expect(running.status).toBe('running');
+      const startedEv = daemon.getSchedulerAuditEvents().find((e) => e.kind === 'daemon_started');
+      const healthPort = startedEv?.detail.healthPort as number;
+      expect(healthPort).toBeGreaterThan(0);
+
+      // Open a genuine in-flight half-open TCP HTTP request (missing terminating CRLF) so Node 24 closeIdleConnections cannot close it
+      const halfOpen = net.createConnection({ host: '127.0.0.1', port: healthPort });
+      activeClosers.push(async () => {
+        halfOpen.destroy();
       });
-      expect(openReqStatus).toBe(200);
+      await new Promise<void>((resolve, reject) => {
+        halfOpen.once('error', reject);
+        halfOpen.once('connect', () => {
+          halfOpen.write('GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n', () => {
+            setTimeout(resolve, 20);
+          });
+        });
+      });
 
       const t0 = Date.now();
-      const boundedStop = await daemon.stop({ drainTimeoutMs: 60 });
-      expect(Date.now() - t0).toBeLessThan(500);
-      expect(boundedStop.status).toBe('stopped');
-      keepAliveAgent.destroy();
+      const timedOutStop = await daemon.stop({ drainTimeoutMs: 60 });
+      const elapsed = Date.now() - t0;
+      expect(elapsed).toBeGreaterThanOrEqual(90);
+      expect(elapsed).toBeLessThan(500);
+      expect(timedOutStop.status).toBe('stopped');
+      expect(timedOutStop.scheduler.status).toBe('draining');
+
+      // While the half-open socket keeps scheduler.stop() in flight, start() MUST fail closed with DAEMON_DRAINING
+      await expect(daemon.start()).rejects.toSatisfy(
+        (err: unknown) =>
+          err instanceof ManagedDaemonStateError &&
+          err.code === 'MANAGED_DAEMON_STATE_ERROR' &&
+          err.reason === 'DAEMON_DRAINING',
+      );
+
+      // Destroy half-open socket and wait cleanly for underlying scheduler.stop() to settle
+      halfOpen.destroy();
+      const deadline = Date.now() + 2_000;
+      while (daemon.getHealthSnapshot().scheduler.status !== 'stopped' && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      await Promise.resolve();
+      expect(daemon.getHealthSnapshot().scheduler.status).toBe('stopped');
+
+      // Restart now succeeds cleanly and subsequent stop closes the new health port with 0 active timers
+      const recovered = await daemon.start();
+      expect(recovered.status).toBe('running');
+      expect(recovered.scheduler.status).toBe('running');
+      expect(recovered.ok).toBe(true);
+      const startedEvents = daemon.getSchedulerAuditEvents().filter((e) => e.kind === 'daemon_started');
+      const recoveredPort = startedEvents[startedEvents.length - 1]?.detail.healthPort as number;
+      expect(recoveredPort).toBeGreaterThan(0);
+
+      const finalStop = await daemon.stop({ drainTimeoutMs: 60 });
+      expect(finalStop.status).toBe('stopped');
+      expect(finalStop.scheduler.status).toBe('stopped');
       expect(clock.activeTimers).toBe(0);
+
+      // Confirm recovered health port is closed (can bind immediately with zero EADDRINUSE)
+      const probe = http.createServer();
+      await new Promise<void>((resolve, reject) => {
+        probe.once('error', reject);
+        probe.listen(recoveredPort, '127.0.0.1', () => {
+          probe.off('error', reject);
+          resolve();
+        });
+      });
+      await new Promise<void>((resolve) => probe.close(() => resolve()));
     });
   });
 });
