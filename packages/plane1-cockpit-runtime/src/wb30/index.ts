@@ -53,6 +53,7 @@ import {
   type DirectoryService,
   type DirectoryServicePorts,
 } from './directory/index.ts';
+import type { Wb30LiveExecutorPort } from './thread/service.ts';
 import {
   createThreadService,
   registerThreadRoutes,
@@ -141,6 +142,7 @@ export interface Wb30RunCostEstimateInput {
 }
 
 export interface Wb30RuntimeOptions {
+  readonly liveExecutor?: Wb30LiveExecutorPort;
   readonly host?: InMemoryWb30CoreHost;
   readonly clock?: ClockPort;
   readonly initialIso?: string;
@@ -166,6 +168,7 @@ export interface Wb30RuntimeOptions {
 }
 
 export interface Wb30DispatchRequest {
+  readonly signal?: AbortSignal;
   readonly method: string;
   readonly pathname: string;
   readonly query?: Readonly<Record<string, string>> | URLSearchParams;
@@ -472,9 +475,11 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
   const defaultEstimatedCost =
     options?.defaultEstimatedRunCostCents ?? DEFAULT_ESTIMATED_RUN_COST_CENTS;
 
-  const threadModelBudgetDelegate: ThreadModelBudgetPort =
-    Object.freeze<ThreadModelBudgetPort>({
-      async reserveForRun(actor, input) {
+  const requestSignalStorage = new AsyncLocalStorage<AbortSignal | undefined>();
+  const threadModelBudgetDelegate = Object.freeze<ThreadModelBudgetPort>({
+    peekExecutionBinding: (...args) => model.peekExecutionBinding(...args),
+
+    async reserveForRun(actor, input) {
       const existingModel = await modelStore.getBotModel(actor.tenantId, input.botId);
       if (!existingModel) {
         // Gracefully skip budget reservation only when bot has no model partition record
@@ -512,22 +517,27 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
         billingOwner: existingModel.billingOwner,
         conversationId: input.conversationId,
       });
-      if (!reserveRes.ok) {
-        return reserveRes;
+      if (!reserveRes.ok) return reserveRes;
+      const current = await budgetInTransaction().peekExecutionBinding(actor.tenantId, input.botId, input.space);
+      const { snapshot } = reserveRes.data;
+      if (isByosRun && (!current?.connectionAvailable || current.connectionId !== snapshot.connectionId ||
+          current.configuredModelId !== snapshot.configuredModelId || current.modelRevision !== snapshot.modelRevisionSnapshot)) {
+        return wb30Err('REVISION_CONFLICT', 'Execution binding changed during reservation.', { retryable: true });
       }
       return wb30Ok(
         Object.freeze({
-          modelRevisionSnapshot: reserveRes.data.snapshot.modelRevisionSnapshot,
-          configuredModelId: reserveRes.data.snapshot.configuredModelId,
-          connectionId: reserveRes.data.snapshot.connectionId,
-          billingOwner: reserveRes.data.snapshot.billingOwner,
+          modelRevisionSnapshot: snapshot.modelRevisionSnapshot,
+          configuredModelId: snapshot.configuredModelId,
+          connectionId: snapshot.connectionId,
+          executionChannel: current?.executionChannel,
+          billingOwner: snapshot.billingOwner,
           currency: reserveRes.data.reservation.currency,
         }),
       );
     },
 
     async recordInitialUsage(actor, input) {
-      await budgetInTransaction().recordUsageFromRun(actor, {
+      return budgetInTransaction().recordUsageFromRun(actor, {
         operationId: input.operationId,
         space: input.space,
         expectedRevision: null,
@@ -553,15 +563,14 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
     },
 
     async settleOnTerminal(actor, input) {
-      if (input.usage.state !== 'confirmed') return;
-      const existingResv = await modelStore.getBudgetReservationByRequest(
-        actor.tenantId,
-        input.requestId,
-      );
-      if (!existingResv || existingResv.state === 'released') {
+      const usage = input.live ?? (input.usage.state === 'confirmed' ? input.usage : null);
+      if (!usage) return;
+      const reservation = await modelStore.getBudgetReservationByRequest(actor.tenantId, input.requestId);
+      if (!reservation || reservation.state === 'released') {
+        if (input.live) return wb30Err('NOT_FOUND', 'Missing active live reservation.');
         return;
       }
-      await budgetInTransaction().settleBudget(actor, {
+      return budgetInTransaction().settleBudget(actor, {
         operationId: input.operationId,
         space: input.space,
         expectedRevision: null,
@@ -569,14 +578,30 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
         botId: input.botId,
         runId: input.runId,
         requestId: input.requestId,
-        settlementReceiptId: input.usage.receiptId,
-        inputTokens: input.usage.inputTokens,
-        outputTokens: input.usage.outputTokens,
-        totalTokens: input.usage.totalTokens,
-        actualCostCents: input.usage.costCents,
-        currency: input.usage.currency,
+        settlementReceiptId: usage.receiptId,
+        inputTokens: usage.inputTokens,
+        outputTokens: usage.outputTokens,
+        totalTokens: usage.totalTokens,
+        actualCostCents: 'costCents' in usage ? usage.costCents : null,
+        currency: 'currency' in usage ? usage.currency : null,
+        cachedInputTokens: input.live?.cachedInputTokens,
+        actualModelVersion: input.live?.actualModelVersion,
         conversationId: input.conversationId,
         runState: input.runState,
+      });
+    },
+
+    async releaseOnFailure(actor, { systemScoped, ...input }) {
+      if (!systemScoped) {
+        // The terminal transaction deduplicates callbacks. Keep the nested release
+        // lock private so it cannot wait on a client using the visible request ID.
+        const operationId = `${input.operationId}_${crypto.randomUUID()}`;
+        const result = await model.releaseBudget(actor, { ...input, operationId, expectedRevision: null });
+        if (result.ok || !['ACTOR_REVOKED', 'FORBIDDEN', 'UNAUTHENTICATED'].includes(result.error.code)) return result;
+      }
+      const { requestId, runId, botId, runState, reason } = input;
+      return model.systemReleaseReservationForRun({
+        tenantId: actor.tenantId, requestId, runId, botId, targetRunState: runState, reason,
       });
     },
   });
@@ -595,6 +620,11 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
     botPolicy: directory.botPolicyPort,
     contextManifest: contextManifestDelegate,
     offlineExecutor: host.executor,
+    liveExecutor: options?.liveExecutor,
+    recoveryAuditStore: host.auditStore,
+    getRequestSignal: () => requestSignalStorage.getStore(),
+    isInActiveTransaction: () => activeTxStorage.getStore()?.alive === true,
+    runOutsideTransaction: (fn) => activeTxStorage.exit(fn),
     roleSnapshotPort: roleSnapshotDelegate,
     toolAccessPort: threadToolAccessDelegate,
     modelBudgetPort: threadModelBudgetDelegate,
@@ -869,7 +899,8 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
         targetRunState: state === 'stopped' ? 'stopped' : 'failed',
         reason: 'runtime_restarted_before_completion',
       } as const));
-    if (model.convergeStrandedRunReservationsSync(stranded) > 0 && stateFile) flushSnapshot();
+    const repaired = model.convergeStrandedRunReservationsSync(stranded);
+    if (stateFile && (thread.coldStartRepaired || repaired > 0)) flushSnapshot();
   }
   persistenceArmed = true;
 
@@ -1103,14 +1134,14 @@ export function createWb30Runtime(options?: Wb30RuntimeOptions): Wb30Runtime {
       return queryResult;
     }
 
-    const result = await matched.spec.handler({
+    const result = await requestSignalStorage.run(request.signal, () => matched.spec.handler({
       method: upper as Wb30HttpMethod,
       pathname: request.pathname,
       params: matched.params,
       query: queryResult.data,
       body: request.body,
       actor: request.actor,
-    });
+    }));
 
     await syncPostDispatchPartitions(matched, request.actor, result);
 
@@ -1172,6 +1203,11 @@ export {
   type SeedDirectoryTemplateInput,
   type SeedDirectoryWorkInput,
 } from './directory/index.ts';
+export type {
+  Wb30LiveExecutorPort, Wb30LivePreparedRun, Wb30LivePrepareRunInput, Wb30LiveRunLaunchMeta,
+  Wb30LiveRunCallbacks, Wb30LiveRunCompleteInput, Wb30LiveRunFailInput, Wb30LiveRunStoppedInput,
+  Wb30LiveExecutorObservation, Wb30LiveRunObservation,
+} from './thread/service.ts';
 export {
   WB30_THREAD_ROUTES,
   createThreadService,
