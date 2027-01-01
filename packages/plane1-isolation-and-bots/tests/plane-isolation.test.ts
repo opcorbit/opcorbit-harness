@@ -603,6 +603,80 @@ describe('R1 module-target checks', () => {
     ]);
   });
 
+  it.each([
+    ['shadowed key', [
+      'import * as mod from "node:module";',
+      'function decoy() { const k = "other"; return k; }',
+      'const k = "createRequire";',
+      'const load = mod[k](import.meta.url);',
+      'load("@opcorbit/plane1-fixture");',
+    ]],
+    ['mutable key', [
+      'import * as mod from "module";',
+      'let k = "createRequire";',
+      'const load = mod[k](import.meta.url);',
+      'load("@opcorbit/plane1-fixture");',
+    ]],
+    ['factory alias with a parameter key', [
+      'import * as mod from "node:module";',
+      'function use(k: string) {',
+      '  const f = mod[k];',
+      '  f(import.meta.url)("@opcorbit/plane1-fixture");',
+      '}',
+    ]],
+    ['CommonJS factory', [
+      'let k = "createRequire";',
+      'require("node:module")[k](__filename)("@opcorbit/plane1-fixture");',
+    ]],
+    ['computed binding on a namespace alias', [
+      'const ns = await import("node:module");',
+      'const alias = ns;',
+      'const { [key]: make } = alias;',
+      'make(import.meta.url)("@opcorbit/plane1-fixture");',
+    ]],
+    ['partially resolved key', [
+      'import * as mod from "module";',
+      'const f = mod["create" + suffix];',
+      'f(import.meta.url)("@opcorbit/plane1-fixture");',
+    ]],
+    ['destructuring assignment', [
+      'let make, k = "createRequire";',
+      '({ [k]: make } = require("module"));',
+      'make(__filename)("@opcorbit/plane1-fixture");',
+    ]],
+  ] as const)('fails closed on a possible createRequire factory via %s', (_, source) => {
+    const root = createTempPlane2Tree();
+    const entry = 'plane2/src/api/index.ts';
+    fs.writeFileSync(path.join(root, entry), source.join('\n'));
+    const report = new PlaneIsolationVerifier().verify({ rootDir: root, entryPoints: [entry] });
+    expect(report.violations).toContainEqual(expect.objectContaining({
+      kind: 'create_require', specifier: '__UNRESOLVED_DYNAMIC_CREATE_REQUIRE__',
+    }));
+  });
+
+  it('follows statically computed createRequire bindings and ignores known non-loaders', () => {
+    const root = createTempPlane2Tree();
+    const entry = 'plane2/src/api/index.ts';
+    fs.writeFileSync(path.join(root, entry), [
+      'import * as mod from "node:module";',
+      'const k = "create" + "Require";',
+      'const { [k]: make } = mod;',
+      'make(import.meta.url)("@opcorbit/plane1-fixture");',
+      'const { createRequire: direct } = mod;',
+      'direct(import.meta.url)("@opcorbit/plane1-fixture");',
+      'const safe = "isBuiltin";',
+      'mod[safe]("node:fs");',
+      'const { [safe]: check } = mod;',
+      'check("node:fs");',
+      'const other = { run() {} };',
+      'other[dynamicKey]();',
+    ].join('\n'));
+    const report = new PlaneIsolationVerifier().verify({ rootDir: root, entryPoints: [entry] });
+    expect(report.violations.map(({ line, kind, specifier }) => ({ line, kind, specifier }))).toEqual(
+      [4, 6].map((line) => ({ line, kind: 'create_require', specifier: '@opcorbit/plane1-fixture' })),
+    );
+  });
+
   it('traverses an audited fixed target and rejects changes to the source that owns it', () => {
     const root = createTempPlane2Tree();
     const generator = 'scripts/generate-design-tokens.mjs';
