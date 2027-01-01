@@ -112,11 +112,9 @@ describe.skipIf(!hasLivePg)('Roles B1 & B2 — Atomic Commands & Single-Active L
 
   afterAll(async () => {
     if (!appPool) return;
-    // Clean up test rows in FK-safe order
+    // Clean up mutable test rows in FK-safe order; audit_events (and FK-restricted
+    // synthetic users/tenants scoped by runSuffix) are strictly append-only per 0007 (D12).
     await appPool.query(`DELETE FROM run_leases WHERE tenant_id = $1`, [
-      tenantId,
-    ]);
-    await appPool.query(`DELETE FROM audit_events WHERE tenant_id = $1`, [
       tenantId,
     ]);
     await appPool.query(
@@ -129,8 +127,6 @@ describe.skipIf(!hasLivePg)('Roles B1 & B2 — Atomic Commands & Single-Active L
     await appPool.query(`DELETE FROM work_graphs WHERE tenant_id = $1`, [
       tenantId,
     ]);
-    await appPool.query(`DELETE FROM users WHERE tenant_id = $1`, [tenantId]);
-    await appPool.query(`DELETE FROM tenants WHERE id = $1`, [tenantId]);
     await appPool.end();
   });
 
