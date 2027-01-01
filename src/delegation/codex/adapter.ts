@@ -3,6 +3,7 @@ import { INTERNAL_SELF_USE_NOTICE } from '@contracts/identity';
 import {
   buildCodexExecArgs,
   createCliOutputStreamParser,
+  normalizeOfficialCliVersion,
   verifyOfficialCliAdmission,
 } from '../common/local-cli';
 import {
@@ -125,23 +126,28 @@ export class CodexDelegationAdapter {
         prompt: '',
         timeoutMs: 5_000,
       });
+      const version = res.exitCode === 0
+        ? normalizeOfficialCliVersion('codex', res.stdout.trim() || res.stderr)
+        : null;
       return {
         client: 'codex',
         binaryPath,
-        available: res.exitCode === 0,
-        versionOutput: res.stdout.trim() || res.stderr.trim(),
+        available: version !== null,
+        versionOutput: version ?? (res.exitCode === 0
+          ? 'VERSION_FORMAT_UNRECOGNIZED'
+          : 'VERSION_PROBE_FAILED'),
         probeExitCode: res.exitCode,
         probedAt,
         retryInterceptionGuaranteed: false,
         isolatedWorkspaceSupported: true,
         internalSelfUseNotice: INTERNAL_SELF_USE_NOTICE,
       };
-    } catch (err) {
+    } catch {
       return {
         client: 'codex',
         binaryPath,
         available: false,
-        versionOutput: err instanceof Error ? err.message : String(err),
+        versionOutput: 'VERSION_PROBE_FAILED',
         probeExitCode: -1,
         probedAt,
         retryInterceptionGuaranteed: false,
@@ -178,6 +184,7 @@ export class CodexDelegationAdapter {
     const isolatedCodexHome = path.join(isolatedWorkDir, '.codex-ephemeral');
 
     try {
+      const allowOfficialCliRuntime = req.allowOfficialCliRuntime === true;
       const { env, strippedKeys } = scrubByosEnvironment(
         req.sourceEnv ?? process.env,
         isolatedWorkDir,
@@ -185,13 +192,12 @@ export class CodexDelegationAdapter {
           CODEX_HOME: isolatedCodexHome,
           OPCORBIT_BYOS_RUN_ID: req.runId,
         },
+        { strictUpstreamProxy: allowOfficialCliRuntime },
       );
 
       const runner = transport ?? executeRealByosCliTransport;
       let binaryPath = req.binaryPath ?? this.defaultBinaryPath;
       let binaryIdentity = undefined;
-      // P1-15: Preserve strict deny-network default (`allowOfficialCliRuntime: false`) unless explicitly opted in WITH checker
-      const allowOfficialCliRuntime = req.allowOfficialCliRuntime === true;
 
       // D03: Real local execution (no injected test transport) MUST pass the unified
       // publisher-identity + loopback-proof + version admission gate shared with HTTP/status!
