@@ -8,9 +8,11 @@ import type { LeaseExecutionContext } from '../../../plane1-automation-daemon/sr
 import { InMemoryGitWorktreeRepository } from '../../../plane1-git-worktree/src/repository';
 import { assertSafeRepoSlug } from '../../../plane1-git-worktree/src/validation';
 import { WorktreeManager } from '../../../plane1-git-worktree/src/worktree-manager';
-import { ProcessGroupSupervisor, terminateProcessGroup } from '../../../plane1-runtime-guard/src/process-group-supervisor';
+import { ProcessGroupKillSlaError, ProcessGroupSupervisor, terminateProcessGroup }
+  from '../../../plane1-runtime-guard/src/process-group-supervisor';
 import type { ProcessGroupTerminationReport, TerminationReason } from '../../../plane1-runtime-guard/src/process-group-supervisor';
-import { QuotaVelocityGuard } from '../../../plane1-runtime-guard/src/quota-velocity-guard';
+import { DEFAULT_HARD_CAP_PERCENT, DEFAULT_VELOCITY_RED_PP, QuotaVelocityGuard }
+  from '../../../plane1-runtime-guard/src/quota-velocity-guard';
 import { SerialBucketContentionError, SerialBucketMutex } from '../../../plane1-runtime-guard/src/serial-bucket-mutex';
 import type { SerialBucketLease } from '../../../plane1-runtime-guard/src/serial-bucket-mutex';
 import { FileBackedSessionFenceStore, SessionFenceRegistry } from '../../../plane1-runtime-guard/src/session-fence';
@@ -18,6 +20,8 @@ import { sha256 } from '../approval-receipt';
 import type { HumanApprovalVerifier } from '../approval-receipt';
 import type { BatchExecutionPlan, ExecutionUnit, HumanApprovalReceipt, PipelineRunSnapshot,
   PipelineUnitSnapshot } from '../client-types';
+import { assertQuotaLimit, clampDispatchDecision } from '../default-runtime';
+import type { QuotaClampLimits } from '../default-runtime';
 import { buildTopologicalWaves, conflictDomain } from '../m2-planner';
 import type { QuotaFamilyProvider, RepositoryProvider, ReviewWipProvider, WorkerCommand, WorkerCommandProvider } from '../types';
 import { git, gitCommonDir, gitResult, GuardViolationError, LockfileIntegrityGuard } from './lockfile-guard';
@@ -31,6 +35,7 @@ export const MIP_DEFAULT_REVIEW_WIP_LIMIT = 3;
 export const MIP_MAX_REVIEW_WIP_LIMIT = 5;
 const mainRef = 'refs/heads/main';
 const defaultWorkerTimeoutMs = 30 * 60_000;
+const maxWorkerOutputBytes = 256 * 1024;
 const terminationOptions = { gracePeriodMs: 150, maxTotalSlaMs: 4_000 };
 
 const registrationKey = randomBytes(32).toString('hex');
@@ -40,21 +45,31 @@ const leases = new SingleActiveLeaseCoordinator({
 const registering = new Map<string, Promise<unknown>>();
 export const repositoryWriteMutex = new SerialBucketMutex();
 
-export interface ParallelPoolOptions {
-  resolveRepository: RepositoryProvider;
-  resolveWorkerCommand: WorkerCommandProvider;
-  reviewWipProvider: ReviewWipProvider;
-  quotaGuard: QuotaVelocityGuard;
-  quotaFamily: QuotaFamilyProvider;
-  approvalVerifier: HumanApprovalVerifier;
-  stateDirectory: string;
-  maxConcurrency?: number;
-  reviewWipLimit?: number;
-  portRangeBase?: number;
-  portStride?: number;
-  pollIntervalMs?: number;
-  workerTimeoutMs?: number;
+export interface SupervisedCommandOutput {
+  readonly exitCode: number | null; readonly signal: NodeJS.Signals | null; readonly stdout: string; readonly stderr: string;
+  readonly stdoutTruncated: boolean; readonly stderrTruncated: boolean; readonly terminationReport: ProcessGroupTerminationReport | null;
 }
+export type BatchAbortTriggerKind = 'quota_hard_cap' | 'quota_velocity_valve' | 'quota_missing_telemetry';
+export interface ParallelPoolUnitExecutionContext {
+  readonly repoSlug: string; readonly runId: string; readonly unit: ExecutionUnit; readonly slot: PortTempSlot; readonly signal: AbortSignal;
+  readonly runSupervisedCommand: (command: WorkerCommand, cwd?: string) => Promise<SupervisedCommandOutput>;
+}
+export interface ParallelPoolOptions {
+  resolveRepository: RepositoryProvider; resolveWorkerCommand: WorkerCommandProvider; reviewWipProvider: ReviewWipProvider;
+  quotaGuard: QuotaVelocityGuard; quotaFamily: QuotaFamilyProvider; approvalVerifier: HumanApprovalVerifier; stateDirectory: string;
+  supervisor?: ProcessGroupSupervisor; sessionFenceRegistry?: SessionFenceRegistry; clock?: () => number;
+  hardCapPercent?: number; velocityRedPp?: number; failClosedOnMissingTelemetry?: boolean; freezeOnUnitFailure?: boolean; abortOnQuotaBreach?: boolean;
+  onTerminationReport?: (report: ProcessGroupTerminationReport) => void;
+  onQuotaBreach?: (event: { runId: string; triggerKind: BatchAbortTriggerKind; reason: string }) => void;
+  maxConcurrency?: number; reviewWipLimit?: number; portRangeBase?: number; portStride?: number; pollIntervalMs?: number; workerTimeoutMs?: number;
+}
+export type UnitExecutorParallelPoolOptions = Omit<ParallelPoolOptions, 'resolveRepository' | 'resolveWorkerCommand' | 'reviewWipProvider'> & {
+  unitExecutor: (ctx: ParallelPoolUnitExecutionContext) => Promise<void>;
+};
+type QuotaCheckOutcome = { kind: 'allowed'; serialLease: SerialBucketLease | null } | { kind: 'busy_3p'; reason: string } |
+  { kind: 'breach'; triggerKind: BatchAbortTriggerKind; reason: string };
+const breachKind = (kind: string): BatchAbortTriggerKind => kind === 'block_velocity_valve'
+  ? 'quota_velocity_valve' : kind === 'block_no_bucket_telemetry' ? 'quota_missing_telemetry' : 'quota_hard_cap';
 
 interface RunState {
   snapshot: PipelineRunSnapshot & { units: PipelineUnitSnapshot[] };
@@ -100,11 +115,13 @@ export class ParallelPool {
   private readonly reviewWipLimit: number;
   private readonly pollIntervalMs: number;
   private readonly workerTimeoutMs: number;
+  private readonly clock: () => number;
+  private readonly quotaLimits: QuotaClampLimits;
   private readonly runs = new Map<string, RunState>();
   private readonly repository = new InMemoryGitWorktreeRepository();
   private readonly manager = new WorktreeManager({ repository: this.repository });
 
-  constructor(private readonly options: ParallelPoolOptions) {
+  constructor(private readonly options: ParallelPoolOptions | UnitExecutorParallelPoolOptions) {
     this.maxConcurrency = limit(options.maxConcurrency ?? MIP_DEFAULT_CONCURRENCY, MIP_MAX_CONCURRENCY, 'maxConcurrency');
     this.reviewWipLimit = limit(options.reviewWipLimit ?? MIP_DEFAULT_REVIEW_WIP_LIMIT, MIP_MAX_REVIEW_WIP_LIMIT, 'reviewWipLimit');
     this.pollIntervalMs = options.pollIntervalMs ?? 500;
@@ -115,10 +132,16 @@ export class ParallelPool {
     if (!Number.isInteger(this.workerTimeoutMs) || this.workerTimeoutMs < 1 || this.workerTimeoutMs > 2_147_483_647) {
       throw new RangeError('workerTimeoutMs must be a positive timer interval');
     }
-    this.sessionFenceRegistry = new SessionFenceRegistry({
-      store: new FileBackedSessionFenceStore(join(options.stateDirectory, 'session-fences.json')),
-    });
-    this.supervisor = new ProcessGroupSupervisor({ sessionFenceRegistry: this.sessionFenceRegistry });
+    const hardCapPercent = assertQuotaLimit(options.hardCapPercent ?? DEFAULT_HARD_CAP_PERCENT, DEFAULT_HARD_CAP_PERCENT, 'hardCapPercent');
+    const velocityRedPp = assertQuotaLimit(options.velocityRedPp ?? DEFAULT_VELOCITY_RED_PP, DEFAULT_VELOCITY_RED_PP, 'velocityRedPp');
+    if (options.supervisor && options.sessionFenceRegistry && options.supervisor.sessionFenceRegistry !== options.sessionFenceRegistry) {
+      throw new Error('supervisor and sessionFenceRegistry must share the same instance');
+    }
+    this.clock = options.clock ?? Date.now;
+    this.quotaLimits = { hardCapPercent, velocityRedPp, failClosedOnMissingTelemetry: options.failClosedOnMissingTelemetry ?? false };
+    this.sessionFenceRegistry = options.sessionFenceRegistry ?? options.supervisor?.sessionFenceRegistry ??
+      new SessionFenceRegistry({ store: new FileBackedSessionFenceStore(join(options.stateDirectory, 'session-fences.json')) });
+    this.supervisor = options.supervisor ?? new ProcessGroupSupervisor({ sessionFenceRegistry: this.sessionFenceRegistry });
     this.allocator = new PortTempAllocator(join(options.stateDirectory, 'tmp'),
       options.portRangeBase ?? 20_000, options.portStride ?? 10, MIP_MAX_CONCURRENCY);
   }
@@ -201,25 +224,57 @@ export class ParallelPool {
     return structuredClone(state.snapshot);
   }
 
+  async waitForRun(runId: string): Promise<PipelineRunSnapshot> {
+    const state = this.runs.get(runId);
+    if (!state) throw new Error('Unknown pipeline run');
+    await state.done;
+    return structuredClone(state.snapshot);
+  }
+  async abortAllRuns(reason: string): Promise<void> {
+    await Promise.allSettled([...this.runs.values()].filter(({ snapshot }) => activeStatuses.has(snapshot.status)).map(({ snapshot }) => this.abortRun(snapshot.runId, reason)));
+  }
+
   private async execute(state: RunState, lease: LeaseExecutionContext): Promise<void> {
-    const { repoSlug } = state.snapshot;
+    const { repoSlug, runId } = state.snapshot;
     const schedulerAbort = new AbortController();
     const signal = AbortSignal.any([state.controller.signal, lease.signal, schedulerAbort.signal]);
+    let fencePromise: Promise<unknown> | undefined; let breachTriggered = false; let frozenByFailure = false;
+    const triggerQuotaBreach = (triggerKind: BatchAbortTriggerKind, reason: string) => {
+      if (breachTriggered || state.controller.signal.aborted) return;
+      breachTriggered = true; state.snapshot.abortReason = reason;
+      this.options.onQuotaBreach?.({ runId, triggerKind, reason });
+      state.controller.abort(new Error(reason));
+      fencePromise = this.sessionFenceRegistry.fenceSession({ sessionId: runId, runId, policyEpoch: 1, reason });
+    };
+    const unitExecutor = 'unitExecutor' in this.options ? this.options.unitExecutor : undefined;
+    const families = [...new Set(state.plan.units.map((u) => typeof this.options.quotaFamily === 'function' ? this.options.quotaFamily(u) : this.options.quotaFamily))];
+    const watchdog = this.options.abortOnQuotaBreach ? setInterval(() => {
+      if (breachTriggered || state.controller.signal.aborted) return;
+      for (const providerFamily of families) {
+        const d = clampDispatchDecision(this.options.quotaGuard.evaluateDispatch({ requestId: `${runId}:watchdog:${providerFamily}`, providerFamily, nowMs: this.clock() }), this.quotaLimits);
+        if (!d.allowed) { triggerQuotaBreach(breachKind(d.decision), d.humanReason); return; }
+      }
+    }, this.pollIntervalMs).unref() : undefined;
     try {
       if (state.plan.units.length === 0) {
         state.snapshot.status = 'completed';
         return;
       }
-      const { repoPath, worktreeRoot } = await this.options.resolveRepository(repoSlug);
-      const rootPath = await realpath(repoPath);
-      const gitDir = await gitCommonDir(rootPath);
-      const baseSha = (await git(rootPath, ['rev-parse', '--verify', mainRef])).trim();
-      const repo = await this.repository.upsertRepo({
-        name: repoSlug, rootPath, gitDir, defaultBranch: 'main', remoteUrl: null, worktreeBaseDir: worktreeRoot,
-      });
+      let gitCtx: { repoId: string; repoPath: string; worktreeRoot: string; gitDir: string; baseSha: string } | undefined;
+      if (!unitExecutor) {
+        const { repoPath, worktreeRoot } = await (this.options as ParallelPoolOptions).resolveRepository(repoSlug);
+        const rootPath = await realpath(repoPath);
+        const gitDir = await gitCommonDir(rootPath);
+        const baseSha = (await git(rootPath, ['rev-parse', '--verify', mainRef])).trim();
+        const repo = await this.repository.upsertRepo({
+          name: repoSlug, rootPath, gitDir, defaultBranch: 'main', remoteUrl: null, worktreeBaseDir: worktreeRoot,
+        });
+        gitCtx = { repoId: repo.id, repoPath: rootPath, worktreeRoot, gitDir, baseSha };
+      }
       const units = new Map(state.plan.units.map((unit) => [unit.unitId, unit]));
       const snapshots = new Map(state.snapshot.units.map((unit) => [unit.unitId, unit]));
       for (const wave of state.plan.waves) {
+        if (frozenByFailure) break;
         signal.throwIfAborted();
         const todo: Array<{ unit: ExecutionUnit; snapshot: PipelineUnitSnapshot }> = [];
         for (const id of wave) {
@@ -235,31 +290,29 @@ export class ParallelPool {
         }
         const active = new Set<Promise<void>>();
         try {
-          while (todo.length) {
+          while (todo.length && !frozenByFailure) {
             signal.throwIfAborted();
             if (active.size >= this.maxConcurrency) {
               await Promise.race(active);
               continue;
             }
-            const pending = await this.options.reviewWipProvider.getPendingReviewCount(repoSlug, signal);
-            if (!Number.isSafeInteger(pending) || pending < 0) throw new Error('Invalid pending review count');
-            if (pending + active.size >= this.reviewWipLimit) {
-              for (const { snapshot } of todo) this.pause(snapshot, 'paused_wip_limit', 'Review WIP limit reached');
-              state.snapshot.status = active.size ? 'running' : 'paused';
-              await this.wait(signal, active);
-              continue;
+            if (!unitExecutor) {
+              const pending = await (this.options as ParallelPoolOptions).reviewWipProvider.getPendingReviewCount(repoSlug, signal);
+              if (!Number.isSafeInteger(pending) || pending < 0) throw new Error('Invalid pending review count');
+              if (pending + active.size >= this.reviewWipLimit) {
+                for (const { snapshot } of todo) this.pause(snapshot, 'paused_wip_limit', 'Review WIP limit reached');
+                state.snapshot.status = active.size ? 'running' : 'paused';
+                await this.wait(signal, active);
+                continue;
+              }
             }
             let selected = -1;
             let quota: SerialBucketLease | null = null;
             for (const [index, entry] of todo.entries()) {
-              const decision = await this.checkQuota(entry.unit, state.snapshot.runId, signal);
-              if (typeof decision === 'string') {
-                this.pause(entry.snapshot, 'paused_quota', decision);
-              } else {
-                quota = decision;
-                selected = index;
-                break;
-              }
+              const outcome = await this.checkQuota(entry.unit, runId, signal);
+              if (outcome.kind === 'allowed') { quota = outcome.serialLease; selected = index; break; }
+              if (outcome.kind === 'breach' && this.options.abortOnQuotaBreach) { triggerQuotaBreach(outcome.triggerKind, outcome.reason); signal.throwIfAborted(); }
+              this.pause(entry.snapshot, 'paused_quota', outcome.reason);
             }
             const next = todo[selected];
             if (!next) {
@@ -287,9 +340,11 @@ export class ParallelPool {
             next.snapshot.status = 'running';
             delete next.snapshot.pauseReason;
             const task = this.runUnit({
-              state, unit: next.unit, snapshot: next.snapshot, slot, serialLease: quota,
-              repoId: repo.id, repoPath: rootPath, worktreeRoot, gitDir, baseSha, signal, lease,
-            }).finally(() => { active.delete(task); });
+              state, unit: next.unit, snapshot: next.snapshot, slot, serialLease: quota, gitCtx, unitExecutor, signal, lease,
+            }).finally(() => {
+              active.delete(task);
+              if (this.options.freezeOnUnitFailure && failureStatuses.has(next.snapshot.status)) frozenByFailure = true;
+            });
             active.add(task);
             state.snapshot.peakActiveWorkers = Math.max(state.snapshot.peakActiveWorkers, active.size);
           }
@@ -312,6 +367,9 @@ export class ParallelPool {
         }
       }
       state.snapshot.status = 'aborted';
+    } finally {
+      if (watchdog) clearInterval(watchdog);
+      if (fencePromise) await fencePromise;
     }
   }
 
@@ -331,21 +389,21 @@ export class ParallelPool {
     }
   }
 
-  private async checkQuota(unit: ExecutionUnit, runId: string, signal: AbortSignal): Promise<SerialBucketLease | null | string> {
+  private async checkQuota(unit: ExecutionUnit, runId: string, signal: AbortSignal): Promise<QuotaCheckOutcome> {
     const providerFamily = typeof this.options.quotaFamily === 'function'
       ? this.options.quotaFamily(unit) : this.options.quotaFamily;
     try {
-      const { decision, serialLease } = await this.options.quotaGuard.evaluateAndAcquireDispatch({
-        requestId: `${runId}:${unit.unitId}`, providerFamily, signal,
+      const { decision: raw, serialLease } = await this.options.quotaGuard.evaluateAndAcquireDispatch({
+        requestId: `${runId}:${unit.unitId}`, providerFamily, signal, nowMs: this.clock(),
       });
-      if (!decision.allowed || decision.evaluatedBuckets.some((bucket) =>
-        bucket.usedPercent >= 90 || bucket.velocityExcessPp >= 15)) {
+      const decision = clampDispatchDecision(raw, this.quotaLimits);
+      if (!decision.allowed) {
         serialLease?.release();
-        return decision.allowed ? 'Quota exceeded the MIP hard threshold' : decision.humanReason;
+        return { kind: 'breach', triggerKind: breachKind(decision.decision), reason: decision.humanReason };
       }
-      return serialLease;
+      return { kind: 'allowed', serialLease };
     } catch (error) {
-      if (error instanceof SerialBucketContentionError) return error.message;
+      if (error instanceof SerialBucketContentionError) return { kind: 'busy_3p', reason: error.message };
       throw error;
     }
   }
@@ -356,58 +414,81 @@ export class ParallelPool {
     signal.throwIfAborted();
     const workerId = `${runId}:${unitId}`;
     const port = String(slot.port);
+    const out = { text: '', bytes: 0, truncated: false }; const err = { text: '', bytes: 0, truncated: false };
+    const push = (buf: typeof out, c: string) => {
+      if (buf.truncated) return;
+      const len = Buffer.byteLength(c, 'utf8');
+      if (buf.bytes + len <= maxWorkerOutputBytes) { buf.text += c; buf.bytes += len; }
+      else { buf.text += Buffer.from(c, 'utf8').subarray(0, maxWorkerOutputBytes - buf.bytes).toString('utf8'); buf.bytes = maxWorkerOutputBytes; buf.truncated = true; }
+    };
     const handle = await this.supervisor.spawnManaged({
       ...command, ...terminationOptions, runId: workerId, sessionId: workerId, policyEpoch: 1, cwd,
-      env: { ...process.env, ...command.env, PORT: port, TMPDIR: slot.tmpDir,
-        MIP_WORKER_PORT: port, MIP_FORBID_PKG_INSTALL: '1' },
+      env: { ...process.env, ...command.env, PORT: port, TMPDIR: slot.tmpDir, MIP_WORKER_PORT: port, MIP_FORBID_PKG_INSTALL: '1' },
+      onStdout: (c) => push(out, c), onStderr: (c) => push(err, c),
     });
     const interruption = Promise.withResolvers<never>();
     let termination: Promise<ProcessGroupTerminationReport> | undefined;
-    let timedOut = false;
-    let confirmedZeroOrphans = false;
+    let timedOut = false; let confirmedZeroOrphans = false; let slaExceeded = false; let reported = false;
+    const reportOnce = (r: ProcessGroupTerminationReport | null | undefined) => { if (r && !reported) { reported = true; this.options.onTerminationReport?.(r); } };
     const terminate = (reason: TerminationReason) => {
       if (termination || handle.child.exitCode !== null || handle.child.signalCode !== null) return;
       timedOut = reason === 'worker_timeout';
       termination = handle.terminate({ reason, ...terminationOptions });
       void termination.catch(interruption.reject);
     };
-    const onAbort = () => terminate('manual_kill');
-    const timer = setTimeout(() => terminate('worker_timeout'), this.workerTimeoutMs);
-    timer.unref();
+    const onAbort = () => terminate(signal.reason instanceof Error && signal.reason.message
+      ? signal.reason.message : typeof signal.reason === 'string' && signal.reason ? signal.reason : 'manual_kill');
+    const timer = setTimeout(() => terminate('worker_timeout'), this.workerTimeoutMs).unref();
     signal.addEventListener('abort', onAbort, { once: true });
     try {
       if (signal.aborted) onAbort();
       const result = await Promise.race([handle.exitPromise, interruption.promise]);
       const report = await termination ?? result.terminationReport;
-      confirmedZeroOrphans = report?.confirmedZeroOrphans ?? false;
+      confirmedZeroOrphans = report?.confirmedZeroOrphans ?? false; reportOnce(report);
       if (timedOut) throw new Error(`Worker timed out after ${this.workerTimeoutMs}ms`);
       signal.throwIfAborted();
-      return result;
+      return { exitCode: result.exitCode, signal: result.signal, stdout: out.text, stderr: err.text,
+        stdoutTruncated: out.truncated, stderrTruncated: err.truncated, terminationReport: report ?? null, permissionViolation: result.permissionViolation };
+    } catch (error) {
+      if (error instanceof ProcessGroupKillSlaError) slaExceeded = true;
+      throw error;
     } finally {
-      clearTimeout(timer);
-      signal.removeEventListener('abort', onAbort);
-      if (!confirmedZeroOrphans) {
-        // The same group sweep used by the supervisor does not fence a naturally completed worker.
-        await terminateProcessGroup(handle.pgid, {
+      clearTimeout(timer); signal.removeEventListener('abort', onAbort);
+      if (!confirmedZeroOrphans && !slaExceeded) {
+        reportOnce(await terminateProcessGroup(handle.pgid, {
           ...terminationOptions, rootPid: handle.pid, fenceToken: handle.fenceToken, reason: 'mip_worker_orphan_sweep',
-        });
+        }));
       }
     }
   }
 
   private async runUnit(input: {
-    state: RunState; unit: ExecutionUnit; snapshot: PipelineUnitSnapshot; slot: PortTempSlot;
-    serialLease: SerialBucketLease | null; repoId: string; repoPath: string; worktreeRoot: string;
-    gitDir: string; baseSha: string; signal: AbortSignal; lease: LeaseExecutionContext;
+    state: RunState; unit: ExecutionUnit; snapshot: PipelineUnitSnapshot; slot: PortTempSlot; serialLease: SerialBucketLease | null;
+    gitCtx?: { repoId: string; repoPath: string; worktreeRoot: string; gitDir: string; baseSha: string };
+    unitExecutor?: (ctx: ParallelPoolUnitExecutionContext) => Promise<void>; signal: AbortSignal; lease: LeaseExecutionContext;
   }): Promise<void> {
-    const { state, unit, snapshot, slot, repoId, repoPath, worktreeRoot, gitDir, baseSha, signal, lease } = input;
+    const { state, unit, snapshot, slot, gitCtx, unitExecutor, signal, lease } = input;
     const { repoSlug, runId } = state.snapshot;
     const branchName = `mip/${runId}/${unit.unitId}`;
-    Object.assign(snapshot, { branchName, baseSha, port: slot.port, slotIndex: slot.slotIndex });
+    Object.assign(snapshot, gitCtx ? { branchName, baseSha: gitCtx.baseSha, port: slot.port, slotIndex: slot.slotIndex }
+      : { port: slot.port, slotIndex: slot.slotIndex });
     let worktreePath: string | undefined;
     try {
       signal.throwIfAborted();
-      const command = await this.options.resolveWorkerCommand({ repoSlug, runId, unit: structuredClone(unit), signal });
+      if (unitExecutor) {
+        await unitExecutor({
+          repoSlug, runId, unit: structuredClone(unit), slot, signal,
+          runSupervisedCommand: async (command, cwd) => {
+            const { permissionViolation: _, ...output } = await this.runWorker(command, cwd ?? slot.tmpDir, slot, runId, unit.unitId, signal);
+            return output;
+          },
+        });
+        signal.throwIfAborted();
+        return;
+      }
+      const gitOptions = this.options as ParallelPoolOptions;
+      const { repoId, worktreeRoot, gitDir, baseSha } = gitCtx!;
+      const command = await gitOptions.resolveWorkerCommand({ repoSlug, runId, unit: structuredClone(unit), signal });
       signal.throwIfAborted();
       const addLock = await repositoryWriteMutex.acquire({ bucketKey: gitDir, holderId: branchName, mode: 'queue', signal });
       try {
@@ -440,7 +521,7 @@ export class ParallelPool {
       const candidatePath = worktreePath;
       const reviewId = await lease.commitSideEffect(() => {
         signal.throwIfAborted();
-        return this.options.reviewWipProvider.publishCandidate({
+        return gitOptions.reviewWipProvider.publishCandidate({
           repoSlug, runId, unit: structuredClone(unit), branchName, candidateSha, worktreePath: candidatePath, signal,
         });
       });
@@ -458,10 +539,10 @@ export class ParallelPool {
     } finally {
       input.serialLease?.release();
       try {
-        if (worktreePath) {
-          const removeLock = await repositoryWriteMutex.acquire({ bucketKey: gitDir, holderId: branchName, mode: 'queue' });
+        if (worktreePath && gitCtx) {
+          const removeLock = await repositoryWriteMutex.acquire({ bucketKey: gitCtx.gitDir, holderId: branchName, mode: 'queue' });
           try {
-            await this.manager.removeWorktree({ repoPath, worktreePath, force: true });
+            await this.manager.removeWorktree({ repoPath: gitCtx.repoPath, worktreePath, force: true });
           } finally {
             removeLock.release();
           }

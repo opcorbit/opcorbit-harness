@@ -24,7 +24,8 @@ mip merge-queue approve <queue-item-id> --receipt-file <json>
 mip merge-queue reject <queue-item-id> --reason <text>
 mip serve [--port <port>] [--config-module <local-module>]
 
-Set PLANE1_MIP_CONFIG_MODULE to a local module exporting mipServiceDeps for the engine.
+Optional: set PLANE1_MIP_CONFIG_MODULE (or --config-module) to a local module exporting
+mipServiceDeps; if omitted, mip falls back to the built-in default runtime.
 Use --runtime-url <loopback-url> or PLANE1_MIP_RUNTIME_URL with the command invocations
 that need to share the state of a running mip serve process.
 Set PLANE1_MIP_SESSION_TOKEN to the same random Bearer token (at least 16 bytes)
@@ -84,12 +85,9 @@ async function jsonFile<T>(file: string | undefined, label: string): Promise<T> 
   throw new UsageError(`${label} must point to a readable JSON object`);
 }
 
-async function loadProductionService(configModule: string | undefined): Promise<MipServicePort> {
-  // The integration slice supplies this module. Keep standalone validation independent of it.
-  const modulePath = '../pipeline-service.js';
-  let module: { createMipPipelineService: (deps: object) => Parameters<typeof bindMipServicePort>[0] | Promise<Parameters<typeof bindMipServicePort>[0]> };
+async function importOptional<T>(modulePath: string): Promise<T> {
   try {
-    module = await import(modulePath);
+    return (await import(modulePath)) as T;
   } catch (error) {
     if (typeof error === 'object' && error !== null && 'code' in error &&
         error.code === 'ERR_MODULE_NOT_FOUND' && 'url' in error &&
@@ -98,12 +96,27 @@ async function loadProductionService(configModule: string | undefined): Promise<
     }
     throw error;
   }
+}
+
+async function loadProductionService(
+  configModule: string | undefined,
+): Promise<{ service: MipServicePort; dispose?: () => Promise<void> }> {
+  if (configModule === undefined) {
+    const { createDefaultMipRuntime } = await importOptional<{
+      createDefaultMipRuntime: () => { service: Parameters<typeof bindMipServicePort>[0]; dispose: () => Promise<void> };
+    }>('../default-runtime.js');
+    const runtime = createDefaultMipRuntime();
+    return { service: bindMipServicePort(runtime.service), dispose: runtime.dispose };
+  }
+  const module = await importOptional<{
+    createMipPipelineService: (deps: object) => Parameters<typeof bindMipServicePort>[0] | Promise<Parameters<typeof bindMipServicePort>[0]>;
+  }>('../pipeline-service.js');
   const path = required(configModule, '--config-module or PLANE1_MIP_CONFIG_MODULE');
   const { mipServiceDeps }: { mipServiceDeps?: object } = await import(pathToFileURL(resolve(path)).href);
   if (!mipServiceDeps || typeof mipServiceDeps !== 'object' || Array.isArray(mipServiceDeps)) {
     throw new UsageError('The config module must export mipServiceDeps');
   }
-  return bindMipServicePort(await module.createMipPipelineService(mipServiceDeps));
+  return { service: bindMipServicePort(await module.createMipPipelineService(mipServiceDeps)) };
 }
 
 function connectRuntime(raw: string, sessionToken: string | undefined): MipServicePort {
@@ -211,6 +224,7 @@ export async function runMipCli(argv: readonly string[], options: MipCliOptions 
     return 0;
   }
 
+  let loaded: { service: MipServicePort; dispose?: () => Promise<void> } | undefined;
   try {
     if (!COMMANDS.has(command) || rest.length ||
         (id !== undefined && command !== 'run' && command !== 'merge-queue')) {
@@ -219,7 +233,7 @@ export async function runMipCli(argv: readonly string[], options: MipCliOptions 
     const runtimeUrl = values['runtime-url'] ?? process.env.PLANE1_MIP_RUNTIME_URL;
     const service = options.service ?? (command !== 'serve' && runtimeUrl
       ? connectRuntime(runtimeUrl, options.sessionToken ?? process.env.PLANE1_MIP_SESSION_TOKEN)
-      : await loadProductionService(values['config-module'] ?? process.env.PLANE1_MIP_CONFIG_MODULE));
+      : (loaded = await loadProductionService(values['config-module'] ?? process.env.PLANE1_MIP_CONFIG_MODULE)).service);
     const output = (data: unknown) => stdout(JSON.stringify(data, null, 2));
     const receipt = () => jsonFile<HumanApprovalReceipt>(values['receipt-file'], '--receipt-file');
 
@@ -292,6 +306,8 @@ export async function runMipCli(argv: readonly string[], options: MipCliOptions 
     else if (error instanceof RuntimeResponseError) stderr(error.message);
     else stderr('MIP command failed. Check the local runtime and approval state.');
     return 1;
+  } finally {
+    await loaded?.dispose?.();
   }
 }
 
