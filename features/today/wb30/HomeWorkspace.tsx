@@ -349,11 +349,7 @@ function Overview({ props }: { props: HomeWorkspaceProps }) {
               )}
             </div>
             <Resource value={activeTasks} retry={props.onRetry && (() => props.onRetry?.('activeTasks'))}>
-              {items =>
-                items.length === 0 && props.activeTasksLoading
-                  ? <p className={styles.message} role="status">正在同步后台任务状态…</p>
-                  : <WorkRows items={items} open={props.onOpenItem} emptyMessage="当前无后台运行中任务" />
-              }
+              {items => <WorkRows items={items} open={props.onOpenItem} emptyMessage="当前无后台运行中任务" />}
             </Resource>
           </section>
         </div>

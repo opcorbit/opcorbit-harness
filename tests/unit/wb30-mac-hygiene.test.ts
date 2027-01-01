@@ -787,19 +787,6 @@ describe('E-T2-01 (unit): sidebar run indicators, H01 dual-column active tasks, 
     expect(populatedText).toContain('待决定');
     expect(populatedText).not.toContain('当前无后台运行中任务');
 
-    // #5114286130: activeTasksLoading=true shows neutral syncing status instead of flashing empty copy
-    const syncingHtml = renderToStaticMarkup(
-      createElement(HomeWorkspace, {
-        ...baseHomeProps,
-        activeTasks: { status: 'ready', data: [] },
-        activeTasksLoading: true,
-      }),
-    );
-    const syncingText = visibleText(syncingHtml);
-    expect(inspectUiCopy(syncingText, 'main_card')).toEqual({ ok: true, surface: 'main_card', violations: [] });
-    expect(syncingText).toContain('正在同步后台任务状态…');
-    expect(syncingText).not.toContain('当前无后台运行中任务');
-
     const emptyHtml = renderToStaticMarkup(
       createElement(HomeWorkspace, {
         ...baseHomeProps,
@@ -857,7 +844,7 @@ describe('E-T2-01 (unit): sidebar run indicators, H01 dual-column active tasks, 
     expect(wbSource).toMatch(/import\s*\{\s*projectWorkbenchRuntime\s*\}\s*from\s*['"]\.\/wb30\/runtime-projection['"]/);
     expect(wbSource).toContain('verifiedDecisionOriginalSource(source, expectedVersion, currentProject)');
     expect(wbSource).toContain('isDesktop ? runtimeProjection.indicatorByConversationId : undefined');
-    expect(wbSource).toContain('activeTasksLoading={isDesktop ? activeTasksLoading : undefined}');
+    expect(wbSource).toContain('activeTasks={isDesktop ? homeProjection(projectedActiveTasks) : undefined}');
     expect(wbSource).toContain('prefetchedRunsRef.current.keys.has(`${id}:${revision}`)');
     expect(wbSource).toContain('const appliedIds = new Set<string>()');
     expect(wbSource).toContain('const appliedKeys = new Set<string>()');

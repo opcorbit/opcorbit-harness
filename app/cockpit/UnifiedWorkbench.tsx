@@ -615,12 +615,11 @@ export function UnifiedWorkbench({
   const makeWb30OperationId = (prefix: string) =>
     `${prefix}_${globalThis.crypto.randomUUID().replace(/-/g, '').slice(0, 20)}`;
   const prefetchedModelsRef = useRef<{ adapter: HttpCockpitAdapter; keys: Set<string> }>({ adapter, keys: new Set() });
-  const prefetchedRunsRef = useRef<{ adapter: HttpCockpitAdapter; keys: Set<string>; failed: Set<string> }>({ adapter, keys: new Set(), failed: new Set() });
+  const prefetchedRunsRef = useRef<{ adapter: HttpCockpitAdapter; keys: Set<string> }>({ adapter, keys: new Set() });
   const prefetchedDecisionSourcesRef = useRef<{ adapter: HttpCockpitAdapter; keys: Set<string> }>({ adapter, keys: new Set() });
   if (prefetchedModelsRef.current.adapter !== adapter) prefetchedModelsRef.current = { adapter, keys: new Set() };
-  if (prefetchedRunsRef.current.adapter !== adapter) prefetchedRunsRef.current = { adapter, keys: new Set(), failed: new Set() };
+  if (prefetchedRunsRef.current.adapter !== adapter) prefetchedRunsRef.current = { adapter, keys: new Set() };
   if (prefetchedDecisionSourcesRef.current.adapter !== adapter) prefetchedDecisionSourcesRef.current = { adapter, keys: new Set() };
-  const [inFlightRunFetches, setInFlightRunFetches] = useState(0);
   const activeChannelMeta = threadId ? latestChannelByConv[threadId] : undefined;
   const latestThreadRunId = threadId ? latestRunIdByConv[threadId] : undefined;
   const latestThreadRun = latestThreadRunId ? wb30Runs[latestThreadRunId] : undefined;
@@ -663,10 +662,9 @@ export function UnifiedWorkbench({
   useEffect(() => {
     const missing = trackedRunIds.filter((id) => !wb30Runs[id] && !prefetchedRunsRef.current.keys.has(`${id}:${revision}`));
     if (missing.length === 0) return;
-    for (const id of missing) { prefetchedRunsRef.current.keys.add(`${id}:${revision}`); prefetchedRunsRef.current.failed.delete(`${id}:${revision}`); }
+    for (const id of missing) prefetchedRunsRef.current.keys.add(`${id}:${revision}`);
     let cancelled = false;
-    const appliedIds = new Set<string>(), trackLoading = isDesktop;
-    if (trackLoading) setInFlightRunFetches((n) => n + 1);
+    const appliedIds = new Set<string>();
     void Promise.all(missing.map(async (runId) => {
       try { const res = await adapter.wb30.getRun(runId); return res.ok ? ([runId, res.data] as const) : null; }
       catch { return null; }
@@ -674,9 +672,9 @@ export function UnifiedWorkbench({
       if (cancelled) return;
       const updates = results.filter((e) => e !== null);
       for (const [runId] of updates) appliedIds.add(runId);
-      for (const id of missing) if (!appliedIds.has(id)) { prefetchedRunsRef.current.keys.delete(`${id}:${revision}`); prefetchedRunsRef.current.failed.add(`${id}:${revision}`); }
+      for (const id of missing) if (!appliedIds.has(id)) prefetchedRunsRef.current.keys.delete(`${id}:${revision}`);
       if (updates.length > 0) setWb30Runs((prev) => ({ ...prev, ...Object.fromEntries(updates) }));
-    }).finally(() => { if (trackLoading) setInFlightRunFetches((n) => Math.max(0, n - 1)); });
+    });
     return () => { cancelled = true; for (const id of missing) if (!appliedIds.has(id)) prefetchedRunsRef.current.keys.delete(`${id}:${revision}`); };
   }, [adapter, trackedRunIdsSig, revision]);
   const activeRunIdsToPoll = isDesktop
@@ -2681,9 +2679,6 @@ export function UnifiedWorkbench({
       ...(task.conversationId ? { conversationId: task.conversationId } : {}), ...(task.runId ? { runId: task.runId } : {}),
     };
   });
-  const hasPendingRunSync = inFlightRunFetches > 0 || trackedRunIds.some((id) => !wb30Runs[id] && !prefetchedRunsRef.current.failed.has(`${id}:${revision}`));
-  const hasFailedTrackedRun = inFlightRunFetches === 0 && trackedRunIds.some((id) => !wb30Runs[id] && prefetchedRunsRef.current.failed.has(`${id}:${revision}`));
-  const activeTasksLoading = isDesktop && projectedActiveTasks.length === 0 && !failed && (!index || (!wb30Home && !wb30HomeError) || hasPendingRunSync);
 
   const contextScope: ConversationRef = {
     projectId: activeProjectId ?? null,
@@ -4338,14 +4333,7 @@ export function UnifiedWorkbench({
                       : !index || agendaLoad === 'loading'
                         ? { status: 'loading' }
                         : { status: 'ready', data: homeAgenda }}
-                  activeTasks={isDesktop
-                    ? failed
-                      ? { status: 'error', message: '工作区读取失败。' }
-                      : projectedActiveTasks.length === 0 && hasFailedTrackedRun
-                        ? { status: 'error', message: '后台任务状态同步失败，请重试。' }
-                        : { status: 'ready', data: projectedActiveTasks }
-                    : undefined}
-                  activeTasksLoading={isDesktop ? activeTasksLoading : undefined}
+                  activeTasks={isDesktop ? homeProjection(projectedActiveTasks) : undefined}
                   continuations={homeProjection(homeWork)} recent={homeProjection(homeWork)}
                   favorites={homeProjection([...homeWork.filter((entry) => stars.includes(entry.id)),
                     ...matches.filter((entry) => stars.includes(entry.key)).map((entry) => ({

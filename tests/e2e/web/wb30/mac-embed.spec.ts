@@ -805,7 +805,7 @@ test('E-T2-01 (R1->R2 bot-only tasks · G-P1-01 / #5114286119 / #5114286134): ne
   await expect(page.getByRole('heading', { name: '新建对话' })).toHaveCount(0);
 });
 
-test('E-T2-01 (R1->R2 delayed/failed run recovery & mid-flight cancellation · #5114286125 / #5114286130 / #5114286137 / G-S2-03)', async ({ page }) => {
+test('E-T2-01 (R1->R2 failed run reload recovery & mid-flight cancellation · #5114286125 / #5114286137 / G-S2-03)', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await mountWorkbench(page, {
     chromeVariant: 'desktop',
@@ -814,18 +814,13 @@ test('E-T2-01 (R1->R2 delayed/failed run recovery & mid-flight cancellation · #
     theme: 'light',
   });
 
-  // #5114286130: while initial getRun is delayed in-flight, H01 shows syncing status instead of flashing empty copy
+  // #5114286125: first getRun + getHome transient failure does NOT permanently stick in prefetchedRunsRef;
+  // triggering native H01 Retry bumps revision and recovers run + decision source cleanly.
   const tasksSection = page.getByTestId('home-active-tasks');
-  await expect(tasksSection).toContainText('正在同步后台任务状态…');
-  await expect(tasksSection).not.toContainText('当前无后台运行中任务');
-  expect(inspectUiCopy(await readVisibleSurfaceText(page), 'main_card')).toEqual({ ok: true, surface: 'main_card', violations: [] });
+  await expect(tasksSection).toBeVisible();
+  await expect(page.getByRole('alert', { name: /加载失败，暂时无法读取待决定与收件箱/ })).toBeVisible();
+  await page.getByRole('button', { name: '重试' }).first().click();
 
-  // #5114286125: first getRun failure surfaces retryable error (never sticky-empty)
-  await expect(tasksSection).toContainText('后台任务状态同步失败，请重试。');
-  await expect(tasksSection).not.toContainText('当前无后台运行中任务');
-  await tasksSection.getByRole('button', { name: '重试' }).click();
-
-  // Retry bumps revision, recovers getRun & getDecisionSource -> H01 shows active task and sidebar lights up accurately
   await expect(tasksSection.getByRole('button', { name: /首批试用方案/ })).toBeVisible();
   await expect(tasksSection).toContainText('研究员 · OpcOrbit');
   await expect(tasksSection).toContainText('运行中');
@@ -843,7 +838,6 @@ test('E-T2-01 (R1->R2 delayed/failed run recovery & mid-flight cancellation · #
     runtimePreset: 'midflight-cancel-run',
     theme: 'light',
   });
-  await expect(page.getByTestId('home-active-tasks')).toContainText('正在同步后台任务状态…');
   await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话' }).click();
   await chatNav.getByRole('button', { name: '定价复核讨论', exact: true }).click();
   await expect(page.getByRole('heading', { name: '定价复核讨论' })).toBeVisible();

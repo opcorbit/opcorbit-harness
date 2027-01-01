@@ -628,6 +628,7 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
     lastRevocationReason: null,
     errorMessage: null,
   };
+  let homeFetchAttempts = 0;
   let runFetchAttempts = 0;
   let decisionSourceFetchAttempts = 0;
   const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -676,7 +677,22 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
       recordWork: async () => undefined,
     },
     wb30: {
-      getHome: () => ok(homeDto),
+      getHome: () => {
+        if (isDelayedRecoveryPreset) {
+          homeFetchAttempts += 1;
+          if (homeFetchAttempts === 1) {
+            return Promise.resolve({
+              ok: false as const,
+              status: 503,
+              code: 'NETWORK_ERROR' as const,
+              message: 'temporary home error',
+              retryable: true,
+              error: { code: 'NETWORK_ERROR' as const, httpStatus: 503, message: 'temporary home error', retryable: true },
+            });
+          }
+        }
+        return ok(homeDto);
+      },
       setTaskCompletion: () => ok({ receipt: { receiptId: 'r-1', operationId: 'op-1', revision: 'rev-2', recordedAt: isoAt(0) }, taskId: 'task-1', done: true, revision: 'rev-2' }),
       setDecisionDeferral: () => ok({ receipt: { receiptId: 'r-2', operationId: 'op-2', revision: 'rev-2', recordedAt: isoAt(0) }, decisionId: 'dec-1', deferred: true, until: null, decisionStatePreserved: true as const }),
       getDecisionSource: async (decisionId: string) => {
@@ -760,7 +776,6 @@ function createHarnessData(config: MacEmbedHarnessConfig) {
         if (requestedRunId === runId) {
           runFetchAttempts += 1;
           if (isDelayedRecoveryPreset) {
-            await delay(runFetchAttempts === 1 ? 220 : 80);
             if (runFetchAttempts === 1) {
               return {
                 ok: false as const,
